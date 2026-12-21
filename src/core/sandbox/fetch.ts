@@ -33,23 +33,29 @@ const PRIVATE_RANGES: ReadonlyArray<readonly [string, number, "ipv4" | "ipv6"]> 
   ["fc00::", 7, "ipv6"],
   ["fe80::", 10, "ipv6"],
   ["fec0::", 10, "ipv6"], // D-SSRF-RANGES-1: site-local (RFC 3879)
+  ["2001:2::", 48, "ipv6"], // RFC 5180 benchmarking: the IPv6 twin of 198.18.0.0/15, non-routable
 ];
 const BLOCKED = new BlockList();
 for (const [net, prefix, type] of PRIVATE_RANGES) BLOCKED.addSubnet(net, prefix, type);
 
-// D-SSRF-FAKEIP-1 (#1403): a Fake-IP DNS (Mihomo, OpenClash, Clash) answers every name with an address in the RFC 2544
-// pool. The guard learns this once per process: it resolves a random name under .invalid, which RFC 6761 says never
-// resolves. A normal resolver answers NXDOMAIN; only an answer inside the pool turns on the exemption, and it covers
-// DNS-resolved names in the pool only. IP literals and every other range stay blocked.
+// D-SSRF-FAKEIP-1 (#1403): a Fake-IP DNS (Mihomo, OpenClash, Clash) answers every name with an address in its fake
+// pool: 198.18.0.0/15 on IPv4 (RFC 2544) and a non-routable range on IPv6 (Mihomo/sing-box default fc00::/18; Clash
+// Verge on macOS answers 2001:2::/48). The guard learns this once per process: it resolves a random name under
+// .invalid, which RFC 6761 says never resolves. A normal resolver answers NXDOMAIN; only an answer inside the pool
+// turns on the exemption, and it covers DNS-resolved names in the pool only. IP literals and every other range stay
+// blocked. A dual-stack resolver answers with both families, so every address of the probe answer must be pooled.
 const FAKE_IP_POOL = new BlockList();
 FAKE_IP_POOL.addSubnet("198.18.0.0", 15, "ipv4");
+FAKE_IP_POOL.addSubnet("fc00::", 18, "ipv6");
+FAKE_IP_POOL.addSubnet("2001:2::", 48, "ipv6");
 const FAKE_IP_PROBE_TLD = ".invalid";
 const FAKE_IP_PROBE_BYTES = 8;
 const FAKE_IP_PROBE_MS = 1500;
 let fakeIpProbe: Promise<boolean> | undefined;
 
 function inFakeIpPool(address: string): boolean {
-  return isIP(address) === 4 && FAKE_IP_POOL.check(address, "ipv4");
+  const family = isIP(address);
+  return family === 4 ? FAKE_IP_POOL.check(address, "ipv4") : family === 6 && FAKE_IP_POOL.check(address, "ipv6");
 }
 
 // One shared probe per process, started only when a name resolves into the pool. A timeout or an error is "no".

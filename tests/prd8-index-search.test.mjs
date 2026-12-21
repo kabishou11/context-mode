@@ -3666,10 +3666,11 @@ async function withDns(map, fn) {
   const prev = dns.promises.lookup;
   dns.promises.lookup = async (name, opts) => {
     // A function map answers any name (it may throw a DNS error or never settle); an object map answers exact names.
-    const address = typeof map === "function" ? await map(name) : map[name];
-    if (address === undefined) return prev.call(dns.promises, name, opts);
-    const r = { address, family: address.includes(":") ? 6 : 4 };
-    return opts?.all ? [r] : r;
+    // A value may be one address or an array (a dual-stack resolver answers both families).
+    const value = typeof map === "function" ? await map(name) : map[name];
+    if (value === undefined) return prev.call(dns.promises, name, opts);
+    const list = (Array.isArray(value) ? value : [value]).map((address) => ({ address, family: address.includes(":") ? 6 : 4 }));
+    return opts?.all ? list : list[0];
   };
   syncBuiltinESMExports();
   try { return await fn(); } finally {
@@ -4326,9 +4327,10 @@ describe("PRD-v2 section 8 / safeFetch", () => {
   }
   // The Fake-IP pool address has no host here: a request to it goes to the local server (the guard still runs first).
   async function withRoute(address, fn) {
+    const routed = new Set(Array.isArray(address) ? address : [address]);
     const prev = http.request;
     http.request = (opts, ...rest) =>
-      prev.call(http, opts && typeof opts === "object" && opts.host === address ? { ...opts, host: "127.0.0.1" } : opts, ...rest);
+      prev.call(http, opts && typeof opts === "object" && routed.has(opts.host) ? { ...opts, host: "127.0.0.1" } : opts, ...rest);
     try { return await fn(); } finally { http.request = prev; }
   }
   async function localServer(handler) {
@@ -4440,6 +4442,55 @@ describe("PRD-v2 section 8 / safeFetch", () => {
         })));
       assert.deepEqual(p.seen, [{ method: "CONNECT", url: "github.test:443" }]);
     } finally { await p.close(); }
+  });
+
+  // Dual-stack Fake-IP (Clash Verge / Mihomo with IPv6 on): getaddrinfo answers every name with a fake IPv4 in
+  // 198.18.0.0/15 and a fake IPv6 (Clash Verge on macOS: 2001:2::/48; Mihomo/sing-box default: fc00::/18). The probe
+  // answer then holds both families, and so does the name's answer: every address must be in a fake pool, and pooled
+  // addresses of both families ride the exemption.
+  test("#1403 Fake-IP dual-stack: A in 198.18.0.0/15 plus AAAA in 2001:2::/48 is recognized and the name is fetched", async () => {
+    const safe = await freshSafeFetch();
+    const fake = fakeIpDns(["198.18.0.1", "2001:2::1"], { "github.test": ["198.18.0.9", "2001:2::9"] });
+    const srv = await localServer((req, res) => res.end("fake-ip dual ok"));
+    try {
+      await withDns(fake.resolve, () => withRoute(["198.18.0.9", "2001:2::9"], () => withEnv({}, async () => {
+        const out = await safe(`http://github.test:${srv.port}/`, AbortSignal.timeout(5000));
+        assert.equal(out.body.toString("utf8"), "fake-ip dual ok");
+      })));
+      assert.equal(srv.hits(), 1);
+      assert.equal(fake.seen.probes, 1, "one cached probe per process");
+    } finally { await srv.close(); }
+  });
+
+  test("#1403 Fake-IP dual-stack: AAAA in Mihomo's default fc00::/18 pool is recognized and the name is fetched", async () => {
+    const safe = await freshSafeFetch();
+    const fake = fakeIpDns(["198.18.0.1", "fc00::1"], { "github.test": ["198.18.0.9", "fc00::9"] });
+    const srv = await localServer((req, res) => res.end("fake-ip fc00 ok"));
+    try {
+      await withDns(fake.resolve, () => withRoute(["198.18.0.9", "fc00::9"], () => withEnv({}, async () => {
+        const out = await safe(`http://github.test:${srv.port}/`, AbortSignal.timeout(5000));
+        assert.equal(out.body.toString("utf8"), "fake-ip fc00 ok");
+      })));
+      assert.equal(srv.hits(), 1);
+      assert.equal(fake.seen.probes, 1);
+    } finally { await srv.close(); }
+  });
+
+  test("#1403 Fake-IP dual-stack: a normal resolver keeps dual-stack answers blocked, and a 2001:2:: literal stays blocked", async () => {
+    const safe = await freshSafeFetch();
+    const fake = fakeIpDns("nxdomain", { "github.test": ["198.18.0.9", "2001:2::9"] });
+    await withDns(fake.resolve, () => withEnv({}, () =>
+      assert.rejects(safe("http://github.test/", AbortSignal.timeout(5000)), (err) => {
+        assert.equal(err.code, "SSRF");
+        assert.equal(err.message, blockedText("github.test"));
+        return true;
+      })));
+    await withEnv({ HTTP_PROXY: "http://127.0.0.1:9" }, () =>
+      assert.rejects(safe("http://[2001:2::9]/latest/meta-data", AbortSignal.timeout(5000)), (err) => {
+        assert.equal(err.code, "SSRF");
+        assert.equal(err.message, blockedText("2001:2::9"));
+        return true;
+      }));
   });
 
   test("GP5/fetch-error-one-line: every failure is one line, code FETCH_FAILED or SSRF", async () => {
