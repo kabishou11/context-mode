@@ -1790,11 +1790,18 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
       });
 
       test("isWordChar matches /[\\p{L}\\p{N}_]/u on every code point", () => {
+        // WORD_RANGES (src/core/store/words.ts) is generated for Unicode 17.0. Unicode never removes letters or digits,
+        // so on a runtime with a newer ICU (e.g. a Homebrew node linked to ICU 79, Unicode 18.0) every code point the
+        // table claims must still match; only that runtime's newly assigned letters (U+0558 in Unicode 18.0) sit
+        // outside the table. Exact equality holds on a runtime whose Unicode data is the table's own version.
         const re = /[\p{L}\p{N}_]/u;
+        const exact = process.versions.unicode === "17.0";
         for (let cp = 0; cp <= 0x10ffff; cp++) {
           if (cp >= 0xd800 && cp <= 0xdfff) continue; // lone surrogates are not characters
           const ch = String.fromCodePoint(cp);
-          assert.equal(isWordChar(cp), re.test(ch), "code point U+" + cp.toString(16));
+          const inTable = isWordChar(cp);
+          if (exact) assert.equal(inTable, re.test(ch), "code point U+" + cp.toString(16));
+          else if (inTable) assert.equal(re.test(ch), true, "code point U+" + cp.toString(16));
         }
       });
 
