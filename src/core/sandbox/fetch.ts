@@ -242,13 +242,22 @@ function noProxy(u: URL): boolean {
 }
 
 // Step 1: per-scheme proxy env, upper case first; an http:// or https:// proxy (https: TLS to the proxy, #1518).
+// A credential with a malformed %-escape (a password pasted with a bare "%") is a bad proxy setting, not a crash:
+// one FETCH_FAILED line, the same code a proxy URL that fails to parse gets.
+function proxyAuth(p: URL): string | undefined {
+  if (p.username === "") return undefined;
+  try {
+    return "Basic " + Buffer.from(decodeURIComponent(p.username) + ":" + decodeURIComponent(p.password)).toString("base64");
+  } catch {
+    throw fail("ERR_INVALID_URL");
+  }
+}
+
 function pickProxy(u: URL): Proxy | undefined {
   const raw = envValue(u.protocol === "https:" ? "HTTPS_PROXY" : "HTTP_PROXY");
   if (raw === undefined || noProxy(u)) return undefined;
   const p = parseUrl(raw.includes("://") ? raw : "http://" + raw);
-  const auth = p.username === "" ? undefined
-    : "Basic " + Buffer.from(decodeURIComponent(p.username) + ":" + decodeURIComponent(p.password)).toString("base64");
-  return { url: p, auth };
+  return { url: p, auth: proxyAuth(p) };
 }
 
 // The eight 16-bit words of an IPv6 address (a zone id after "%" is dropped; a dotted tail gives two words).

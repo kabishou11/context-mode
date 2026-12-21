@@ -4199,6 +4199,29 @@ describe("PRD-v2 section 8 / safeFetch", () => {
       }));
   });
 
+  test("HTTP_PROXY credentials: percent-encoded user and password are sent as Basic auth; a malformed %-escape is one FETCH_FAILED line", async () => {
+    let auth = null;
+    const p = await recordingProxy((req, res) => {
+      auth = req.headers["proxy-authorization"] ?? null;
+      return false;
+    });
+    try {
+      await withEnv({ HTTP_PROXY: `http://u%40x:p%40ss@127.0.0.1:${p.port}` }, async () => {
+        const out = await safeFetch("http://docs.parity.test/page", AbortSignal.timeout(5000));
+        assert.equal(out.body.toString("utf8"), "proxied");
+      });
+      assert.equal(auth, "Basic " + Buffer.from("u@x:p@ss").toString("base64"));
+    } finally { await p.close(); }
+    // A bare "%" in the password is not a valid %-escape. decodeURIComponent throws a raw URIError, which the tool layer
+    // turns into the generic internal-error line; the fetch must answer with its own one line instead.
+    await withEnv({ HTTP_PROXY: "http://user:p%ss@127.0.0.1:9" }, () =>
+      assert.rejects(safeFetch("http://docs.parity.test/", new AbortController().signal), (err) => {
+        assert.equal(err.code, "FETCH_FAILED");
+        assert.equal(err.message, "Fetch failed: ERR_INVALID_URL. Fix: check the URL or proxy.");
+        return true;
+      }));
+  });
+
   // #1518: NO_PROXY=* and NO_PROXY=example.com:443 still sent the request to the proxy; so did a CIDR entry for an IP
   // literal. The common NO_PROXY forms (curl, Node's own env proxy): "*" matches every host, "host:port" matches that
   // host on that port only, a "*." or "." prefix matches the subdomains, an a.b.c.d/n entry matches an IP literal in
